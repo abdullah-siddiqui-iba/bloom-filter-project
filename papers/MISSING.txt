@@ -1,0 +1,10 @@
+Papers that could not be downloaded as PDF:
+
+[2] 02_Carter_1978_Membership_Testers.pdf
+    Title: Exact and Approximate Membership Testers (Carter, Floyd, Gill, Markowsky, Wegman, STOC 1978)
+    Link:  https://doi.org/10.1145/800133.804332
+    Reason: ACM Digital Library returned 403 (access wall).
+
+Note: [3] 03_Fan_2000_Summary_Cache.pdf was converted from the authors' PostScript
+(http://www.cs.wisc.edu/~cao/papers/summarycache.ps); the page offers no PDF.
+It has no selectable text (bitmap fonts).
