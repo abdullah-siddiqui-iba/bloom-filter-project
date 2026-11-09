@@ -151,7 +151,7 @@ def plot(df: pd.DataFrame) -> plt.Figure:
         ax4.text(i - 0.2, b, f"{b:.2f}", ha="center", va="bottom", fontsize=8)
         ax4.text(i + 0.2, t, f"{t:.2f}", ha="center", va="bottom", fontsize=8)
     ax4.set_xticks(list(x), ["insert", "reject non-member", "confirm member"])
-    ax4.set(ylabel="µs per operation", title=r"Time per operation, n = $10^6$ (mean of keys kinds, 5 seeds)")
+    ax4.set(ylabel="µs per operation", title=r"Time per operation, n = $10^6$ (mean of key kinds, 5 seeds)")
     ax4.legend(fontsize=8)
     fig.tight_layout()
     return fig

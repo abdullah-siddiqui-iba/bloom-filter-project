@@ -104,7 +104,7 @@ sets d bits a1..ad to 1. A test accepts if all d bits are 1 and rejects on the f
 - n = 50,000 dictionary words out of 500,000. Conventional method with b = 19, T = 4:
   about 2,000,000 bits.
 - Method 2 with P = 1/16, T = 2: N = n · log2 e · log2 16 = 50,000 · 1.4427 · 4 ≈
-  288,539 bits ("less than 300,000 bits"); our experiment 6 measures N = 288,539.
+  288,539 bits ("less than 300,000 bits"); the filter built in our experiment 6 has N = 288,542 bits (results/summary.md §6).
 - Disk accesses: 50,000 + 450,000/16 ≈ 78,000 of 500,000 (16%), an 84% reduction.
 
 ---
