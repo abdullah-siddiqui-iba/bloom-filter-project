@@ -1,0 +1,791 @@
+\documentclass[11pt,a4paper]{article}
+
+% ---------------------------------------------------------------------------
+% Packages (all standard in TeX Live / Overleaf)
+% ---------------------------------------------------------------------------
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{subcaption}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=green!40!black,urlcolor=blue!60!black]{hyperref}
+\usepackage[nameinlink,capitalise]{cleveref}
+
+\graphicspath{{figures/}}
+
+% ---------------------------------------------------------------------------
+% Theorem environments and macros
+% ---------------------------------------------------------------------------
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{corollary}[theorem]{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\newtheorem{assumption}{Assumption}
+\renewcommand{\theassumption}{A\arabic{assumption}}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+
+\crefname{assumption}{Assumption}{Assumptions}
+\crefname{algorithm}{Algorithm}{Algorithms}
+
+\newcommand{\eps}{\varepsilon}
+\newcommand{\lgtwo}{\log_2}
+\newcommand{\Prob}{\Pr}
+\newcommand{\xor}{\oplus}
+\newcommand{\stirling}[2]{\genfrac{\{}{\}}{0pt}{}{#1}{#2}}
+
+\setlength{\parskip}{0.15em}
+\setlength{\emergencystretch}{2em}
+\renewcommand{\floatpagefraction}{0.75}
+\renewcommand{\topfraction}{0.85}
+\renewcommand{\textfraction}{0.12}
+\makeatletter
+\providecommand*{\theHALG@line}{}
+\renewcommand*{\theHALG@line}{\thealgorithm.\arabic{ALG@line}}
+\makeatother
+
+% ---------------------------------------------------------------------------
+\title{\textbf{Bloom Filters: Space/Time Trade-offs\\ in Hash Coding with Allowable Errors}\\[0.4em]
+\large An exposition of Bloom (1970) and its follow-up work}
+\author{Abdullah Siddiqui \quad (ERP 36210)\\[0.2em]
+\small Algorithms, Fall 2026}
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Testing whether an item belongs to a large set normally requires enough memory to store the whole set. In 1970 Bloom observed that if a small, controlled fraction of \emph{false positives} is acceptable, the memory can be reduced to a few bits per element, independently of how large the elements are. This report gives a detailed exposition of Bloom's paper: the two hash-coding methods it compares, the derivation of the false positive rate of the second method (now called the \emph{Bloom filter}), and the optimal choice of its parameters. We make every independence assumption in the analysis explicit, compare the resulting space $m \approx 1.44\, n \lgtwo(1/\eps)$ with the information-theoretic lower bound $n\lgtwo(1/\eps)$, and discuss the correction of Bose et al.\ for small filters and the double-hashing technique of Kirsch and Mitzenmacher. We then treat two follow-up structures in depth, the counting Bloom filter, which supports deletion, and the xor filter, which reduces the space overhead from $1.44$ to about $1.23$ times the lower bound for static sets, and survey cuckoo, binary fuse and learned filters. All structures were implemented in Python and evaluated in eight experiments with up to $10^6$ keys and $10^6$ non-member queries over five seeds. The measured false positive rate matches the classical formula to within $1\%$ for $m/n \le 12$, the space overhead is $1.437$--$1.453$ for the Bloom filter and $1.228$ for the xor filter, and a Bloom filter with a $1\%$ error rate uses $84$--$115$ times less memory than a Python \texttt{set} holding the same URL- or e-mail-like keys.
+\end{abstract}
+
+{\setcounter{tocdepth}{1}\small\tableofcontents}
+\bigskip
+
+% ===========================================================================
+\section{Introduction}
+\label{sec:intro}
+
+\subsection{The membership problem}
+Let $S$ be a set of $n$ elements drawn from a large universe $U$. A \emph{membership query} asks, for an arbitrary $x \in U$, whether $x \in S$. An exact answer requires storing $S$ in some form, and the memory this takes grows with the total size of the elements: a million URLs of fifty characters occupy tens of megabytes before any indexing overhead is added. An \emph{approximate membership} structure trades exactness for space, but only in one direction:
+\begin{itemize}
+  \item \textbf{No false negatives.} If $x \in S$, the structure always answers ``yes''.
+  \item \textbf{Bounded false positives.} If $x \notin S$, the structure may wrongly answer ``yes'', but only with probability at most $\eps$, a rate chosen in advance.
+\end{itemize}
+The one-sided guarantee is what makes such a structure useful as a \emph{filter} placed in front of a slower exact lookup: every ``no'' is final and saves the slow lookup, and every ``yes'' is confirmed by the slow lookup, so the overall system remains exact. The question studied in this report is the precise trade-off between memory (bits per element), query time, and the error rate $\eps$.
+
+\subsection{Bloom's motivation}
+Bloom~\cite{bloom1970} was motivated by applications in which ``the great majority of messages to be tested will not belong to the given set''. In such applications the time to \emph{reject} a non-member is what matters most, and the full set is too large to be kept in fast (core) memory. His running example is automatic hyphenation: about $90\%$ of English words can be hyphenated by simple rules, and only the remaining $10\%$ need a dictionary lookup on disk~\cite[``A Sample Application'']{bloom1970}. A small in-memory hash area that rejects most rule-following words immediately, and occasionally lets one through by mistake at the cost of a single unnecessary disk access, removes most of the disk traffic.
+
+Bloom measured each method on three \emph{computational factors}~\cite[``Computational Factors'']{bloom1970}:
+\begin{enumerate}
+  \item \textbf{Space}: the number of bits $N$ in the hash area.
+  \item \textbf{Reject time}: the mean time to classify a non-member, measured in units of ``the time required to calculate a single bit address in the hash area, to access the addressed bit, and to make an appropriate test of the bit's contents''; in other words, the number of \emph{bits tested}.
+  \item \textbf{Allowable fraction of errors}: the fraction $P$ of non-members that are wrongly accepted, i.e.\ the false positive rate.
+\end{enumerate}
+Bloom himself calls the bit-level time unit ``a very strong assumption'' (footnote~1 of~\cite{bloom1970}), since real machines compare whole words; we return to this point in \cref{sec:methods,sec:exp6}.
+
+\subsection{History and significance}
+The structure Bloom proposed as his ``Method~2'' is now one of the most widely used probabilistic data structures. Bloom filters sit in front of disk reads in log-structured merge-tree (LSM) key-value stores such as LevelDB and RocksDB~\cite[Sec.~2]{graf2020}, and they are used in web caching~\cite{fan2000}, network routing and measurement, and peer-to-peer systems~\cite{broder2004}. Later work added deletions~\cite{fan2000}, sharpened the analysis~\cite{kirsch2008,bose2008}, established the space lower bound~\cite{carter1978}, and produced filters that use less space than a Bloom filter~\cite{fan2014,graf2020,graf2022}. The paper is also well suited to an algorithms course: the analysis uses only elementary probability, and every claim can be checked with a short experiment, which is what this report does.
+
+\subsection{Main result}
+The central result, in modern notation, is the following.
+
+\begin{theorem}[False positive rate and optimal parameters]
+\label{thm:main}
+Insert $n$ elements into an array of $m$ bits using $k$ independent uniform hash functions. Under the independence assumptions made explicit in \cref{sec:analysis}, the probability that a non-member is reported as present is approximately
+\[
+  \eps \approx \bigl(1 - e^{-kn/m}\bigr)^{k}.
+\]
+This is minimised at $k = (m/n)\ln 2$, where half of the bits are $1$ and $\eps \approx (1/2)^{k} \approx 0.6185^{m/n}$. Consequently, a target rate $\eps$ requires
+\[
+  m \approx \frac{n \ln(1/\eps)}{(\ln 2)^2} = \lgtwo e \cdot n\lgtwo(1/\eps) \approx 1.44\, n \lgtwo(1/\eps)
+\]
+bits, independently of the size of the elements.
+\end{theorem}
+
+Since any approximate membership structure needs at least $n\lgtwo(1/\eps)$ bits (\cref{thm:lower}), a Bloom filter uses about $44\%$ more space than necessary. This gap drives much of the follow-up work.
+
+\paragraph{Outline.} \Cref{sec:methods} presents Bloom's two methods in modern notation and the Bloom filter's insertion and lookup, using a small running example. \Cref{sec:analysis} derives the false positive rate step by step, the optimal parameters, the lower bound, and the two refinements due to Bose et al.\ and to Kirsch and Mitzenmacher. \Cref{sec:followup} treats counting Bloom filters and xor filters in depth and surveys other variants. \Cref{sec:experiments} describes our implementation and eight experiments. \Cref{sec:discussion} discusses real-world use, limitations and open directions, and \cref{sec:conclusion} concludes.
+
+% ===========================================================================
+\section{Bloom's two methods and the Bloom filter}
+\label{sec:methods}
+
+\subsection{Notation}
+Bloom's paper uses its own notation, with primes distinguishing the two methods. \Cref{tab:notation} gives the correspondence with the modern notation used in the rest of this report.
+
+\begin{table}[!htbp]
+\centering
+\caption{Bloom's notation~\cite{bloom1970} and the modern notation used in this report.}
+\label{tab:notation}
+\begin{tabular}{lll}
+\toprule
+Bloom & Modern & Meaning \\
+\midrule
+$n$ & $n$ & number of stored messages (keys) \\
+$N, N', N''$ & $m$ & size of the hash area in bits \\
+$P, P', P''$ & $\eps$ & allowable fraction of errors (false positive rate) \\
+$d$ & $k$ & number of bits set per message (Method~2) \\
+$\phi', \phi''$ & --- & fraction of empty cells (Method~1) or zero bits (Method~2) \\
+$T, T', T''$ & --- & mean number of bits tested to reject a non-member \\
+$c$ & --- & code length in bits (Method~1) \\
+$S$ & --- & normalised space $N / (n \lgtwo(1/P))$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The conventional method}
+Bloom's baseline is an open-addressing hash table of $h$ cells, each of $b+1$ bits, holding the messages themselves~\cite[``A Conventional Hash-Coding Method'']{bloom1970}. The first bit of every stored message is forced to $1$ so that an empty cell (all zeros) can be recognised. A test probes a sequence of cells until it finds either an empty cell (reject) or the message itself (accept). This method makes no errors, but it stores every message in full.
+
+\subsection{Method 1: hash codes}
+Bloom's first new method keeps the same table but stores in each cell only a $c$-bit \emph{code} of the message, with $c < b$~\cite[``Two Hash-Coding Methods with Allowable Errors'']{bloom1970}. Again the first bit of each code is forced to $1$. To store a message, probe until an empty cell is found and write the code. To test a message, probe until an empty cell is found (reject) or a cell with the same code is found (accept). Because many messages share a code, a non-member whose code happens to equal the code in one of the probed cells is falsely accepted; Bloom calls these \emph{errors of commission}.
+
+\paragraph{Reject time.} Let $\phi'$ be the fraction of empty cells. When a non-member's code is compared with the code in an occupied cell, the first bit always matches and each later bit matches with probability $1/2$, so the expected number of bits examined before a mismatch is
+\[
+  E = \sum_{x \ge 1} (x+1) \left(\tfrac12\right)^{x} = 3 .
+\]
+A probe hits an empty cell with probability $\phi'$ (one bit tested) and an occupied cell otherwise ($E$ bits tested, then continue), so $T' = (1-\phi')(E + T') + \phi'$, which gives Bloom's
+\begin{equation}
+  T' = \frac{3}{\phi'} - 2 \qquad \text{\cite[eqs.~(5)--(11)]{bloom1970}.}
+  \label{eq:method1-time}
+\end{equation}
+
+\paragraph{Error rate, and a correction.} Bloom estimates the error as $P' = 2^{-(c-1)}/\phi'$~\cite[eq.~(13)]{bloom1970}: each of the expected $1/\phi'$ probed cells matches the $c-1$ free code bits with probability $2^{-(c-1)}$. However, the last probed cell of an unsuccessful search is empty and cannot match, so only $(1-\phi')/\phi'$ \emph{occupied} cells are compared on average. The corrected estimate is therefore
+\begin{equation}
+  P' \approx 2^{-(c-1)}\,\frac{1-\phi'}{\phi'} ,
+  \label{eq:method1-error}
+\end{equation}
+and Bloom's eq.~(13) is too large by a factor $1/(1-\phi')$, which equals $2$ at $\phi' = 1/2$. Our measurements in experiment~6 agree with~\eqref{eq:method1-error} to within $3\%$ (ratio $0.97$--$1.03$), whereas the ratio of measured error to Bloom's eq.~(13) ranges from $0.10$ to $0.90$. Since eq.~(13) overestimates the error, Bloom's analysis is slightly pessimistic about Method~1; his overall conclusion is not affected.
+
+\subsection{Method 2: the Bloom filter}
+Bloom's second method drops the cells altogether~\cite[``Two Hash-Coding Methods with Allowable Errors'']{bloom1970}. The hash area is an array $B$ of $m$ individually addressable bits, initially all $0$. Each element $x$ is mapped by $k$ hash functions to positions $h_1(x), \dots, h_k(x)$.
+
+\begin{algorithm}[htbp]
+\caption{Bloom filter: insertion and query.}
+\label{alg:bloom}
+\small\begin{algorithmic}[1]
+\Procedure{Insert}{$x$}
+  \For{$i \gets 1$ \textbf{to} $k$}
+    \State $B[h_i(x)] \gets 1$
+  \EndFor
+\EndProcedure
+\Statex
+\Function{Query}{$z$}
+  \For{$i \gets 1$ \textbf{to} $k$}
+    \If{$B[h_i(z)] = 0$}
+      \State \Return \textsc{definitely not in $S$} \Comment{stop at the first $0$}
+    \EndIf
+  \EndFor
+  \State \Return \textsc{probably in $S$}
+\EndFunction
+\end{algorithmic}
+\end{algorithm}
+
+A query for a member always finds its $k$ bits set, so there are no false negatives. A non-member $z$ is a false positive exactly when each of its $k$ positions has been set by some other element. A rejection stops at the first zero bit, so if a fraction $\phi''$ of the bits are zero, the expected number of bits tested to reject a non-member is about $T'' = 1/\phi''$; this is Bloom's reject time for Method~2.
+
+\paragraph{Running example.} Throughout the report we use one small example: $m = 16$, $k = 3$, and the keys \emph{apple}, \emph{banana} and \emph{cherry}. All positions were computed by our implementation's hash functions (\cref{sec:impl}). \Cref{fig:running-inserts} shows the three insertions: $h(\text{apple}) = \{3, 14, 9\}$, $h(\text{banana}) = \{9, 12, 15\}$ and $h(\text{cherry}) = \{13, 15, 1\}$. Bits $9$ and $15$ are shared, so seven of the sixteen bits are $1$ afterwards (fill ratio $7/16 = 0.4375$). The classical formula of \cref{thm:main} gives $(1-e^{-9/16})^3 \approx 0.0796$, and the estimate from the current fill ratio is $0.4375^3 \approx 0.0837$.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.66\linewidth]{running_1_inserts.png}
+\caption{Running example (our own drawing): inserting \emph{apple}, \emph{banana} and \emph{cherry} into a Bloom filter with $m=16$ bits and $k=3$ positions per key. Bits~$9$ and~$15$ are set by two keys each.}
+\label{fig:running-inserts}
+\end{figure}
+
+\Cref{fig:running-queries} shows two queries. For \emph{grape}, $h(\text{grape}) = \{10, 13, 0\}$; bit $10$ is $0$, so grape is correctly rejected after testing a single bit, which is exactly Bloom's notion of a fast rejection. For \emph{kiwi}, $h(\text{kiwi}) = \{13, 3, 9\}$; all three bits are $1$ (set by cherry, apple, and apple and banana respectively), so kiwi is reported as ``probably present'' although it was never inserted: a false positive.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.66\linewidth]{running_2_queries.png}
+\caption{Running example (our own drawing), $m=16$, $k=3$: \emph{grape} is rejected after one bit test; \emph{kiwi} is a false positive because all of its bits were set by other keys.}
+\label{fig:running-queries}
+\end{figure}
+
+\subsection{Bloom's comparison of the two methods}
+Bloom compares the methods through the normalised space $S = N/(n\lgtwo(1/P))$ as a function of the reject time $T$~\cite[``Comparison of Methods 1 and 2'']{bloom1970}. For Method~1 he obtains
+\begin{equation}
+  S' = \frac{T'+2}{T'-1}\left(1 + \frac{1 + \lgtwo\bigl((T'+2)/3\bigr)}{\lgtwo(1/P)}\right)
+  \qquad\text{\cite[eq.~(23)]{bloom1970}.}
+  \label{eq:S1}
+\end{equation}
+For Method~2 the derivation is short in modern notation. If a fraction $\phi$ of the bits is zero after $n$ insertions, then $\phi \approx e^{-kn/m}$, so $k = (m/n)\ln(1/\phi)$, and the error rate is $P = (1-\phi)^{k}$. Taking logarithms,
+\[
+  \lgtwo\frac1P = k \lgtwo\frac{1}{1-\phi} = \frac{m}{n}\,\ln\frac1\phi\,\lgtwo\frac{1}{1-\phi},
+\]
+and therefore
+\[
+  S'' = \frac{m}{n\lgtwo(1/P)} = \frac{1}{\ln(1/\phi)\,\lgtwo\bigl(1/(1-\phi)\bigr)} = \frac{\lgtwo e}{\lgtwo(1/\phi)\,\lgtwo\bigl(1/(1-\phi)\bigr)} .
+\]
+Substituting $\phi = 1/T''$ gives Bloom's eq.~(24),
+\begin{equation}
+  S'' = \frac{\lgtwo e}{\lgtwo(1/T'')\,\lgtwo(1-1/T'')} .
+  \label{eq:S2}
+\end{equation}
+The denominator is symmetric in $\phi \leftrightarrow 1-\phi$ and is largest at $\phi = 1/2$, i.e.\ $T'' = 2$, where $S'' = \lgtwo e \approx 1.4427$. (The paper prints this value as $1.47$; the correct value is $\lgtwo e = 1.4427$.) Comparing~\eqref{eq:S1} and~\eqref{eq:S2}, Bloom concludes that for a given reject time Method~2 needs less space than Method~1 for the same allowable error; this is the main conclusion of the paper.
+
+This conclusion depends on the cost model. In footnote~2 Bloom notes that if the machine tests multibit chunks rather than single bits, and if the cost of computing additional hash addresses is counted, the advantage of Method~2 ``may no longer hold''~\cite{bloom1970}. Experiment~6 (\cref{sec:exp6}) confirms the conclusion in Bloom's bit-tested model and shows that, in wall-clock time, the two methods are indistinguishable in our implementation.
+
+\paragraph{The hyphenation example.} For the hyphenation application, Bloom takes $n = 50{,}000$ exceptional words out of $500{,}000$. The conventional method with $T = 4$ needs about $2{,}000{,}000$ bits. Method~2 with $P = 1/16$ and $T = 2$ needs
+\[
+  N = n \cdot \lgtwo e \cdot \lgtwo 16 = 50{,}000 \cdot 1.4427 \cdot 4 \approx 288{,}539 \text{ bits},
+\]
+which Bloom reports as ``less than $300{,}000$ bits''. The number of disk accesses drops from $500{,}000$ to about $50{,}000 + 450{,}000/16 \approx 78{,}000$, a reduction of $84\%$~\cite[``Analysis of Hyphenation Sample Application'']{bloom1970}. The filter built in our experiment~6 for this setting has $N = 288{,}542$ bits.
+
+% ===========================================================================
+\section[False positive analysis, optimal parameters and the lower bound]{False positive analysis, optimal parameters\\ and the lower bound}
+\label{sec:analysis}
+
+\subsection{Deriving the false positive rate}
+We now derive the formula of \cref{thm:main} step by step, following~\cite[Sec.~2.1]{broder2004} and marking each place where independence is assumed. The first assumption concerns the hash functions.
+
+\begin{assumption}[Ideal hashing]
+\label{ass:hash}
+Each of the $k$ positions of every element is uniformly distributed on $\{0, \dots, m-1\}$ and independent of all other positions.
+\end{assumption}
+
+\begin{lemma}
+\label{lem:zero}
+Under \cref{ass:hash}, after inserting $n$ elements, a fixed bit is still $0$ with probability
+\[
+  p' = \left(1 - \frac1m\right)^{kn} \approx e^{-kn/m} =: p .
+\]
+\end{lemma}
+\begin{proof}
+A single hash position misses a fixed bit $b$ with probability $1 - 1/m$. Inserting $n$ elements computes $kn$ positions, which are independent by \cref{ass:hash}, so all of them miss $b$ with probability $(1-1/m)^{kn}$. For large $m$, $\ln(1 - 1/m) = -1/m + O(1/m^2)$, so $(1-1/m)^{kn} = e^{-kn/m}(1 + O(kn/m^2))$.
+\end{proof}
+
+A non-member $z$ is a false positive if and only if all $k$ bits $B[h_1(z)], \dots, B[h_k(z)]$ are $1$. Each of these bits is $1$ with probability $1 - p'$. To multiply these probabilities we need a second, much stronger assumption.
+
+\begin{assumption}[Independent bit events]
+\label{ass:bits}
+The events ``$B[h_i(z)] = 1$'' for $i = 1, \dots, k$ are independent.
+\end{assumption}
+
+\begin{proposition}[Classical formula]
+\label{prop:classical}
+Under \cref{ass:hash,ass:bits}, the false positive rate is
+\[
+  \eps = (1 - p')^{k} \approx \bigl(1 - e^{-kn/m}\bigr)^{k} .
+\]
+\end{proposition}
+
+\Cref{ass:bits} is \emph{false}. The bits of the array are not independent: knowing that $B[h_1(z)] = 1$ makes it more likely that many bits are $1$, which in turn makes $B[h_2(z)] = 1$ more likely~\cite[Sec.~1]{bose2008}. The formula is nevertheless accurate for large filters, because the number of zero bits is sharply concentrated around its mean $p'm$; conditional on that number, the $k$ query positions are independent uniform positions, and the probability that all hit a $1$ bit is close to $(1-p')^k$~\cite[Sec.~2.1]{broder2004}. For small filters the dependence matters; we return to this in \cref{sec:bose}.
+
+Bloom's own derivation~\cite[eqs.~(16)--(17)]{bloom1970} assumes that each message sets $d$ \emph{distinct} bits, so a bit avoids one message with probability $1 - d/N''$, giving $\phi'' = (1 - d/N'')^n$ and $P'' = (1-\phi'')^d$. It uses the same independence step as \cref{ass:bits} in the last equality.
+
+\subsection{Optimal number of hash functions and size}
+For fixed $m$ and $n$, choosing $k$ involves a trade-off: more hash functions give a non-member more chances to hit a zero bit, but also set more bits to $1$.
+
+\begin{theorem}[Optimal $k$]
+\label{thm:optk}
+The function $\eps(k) = (1 - e^{-kn/m})^k$ is minimised at $k^* = (m/n)\ln 2$. At this value exactly half of the bits are expected to be $0$, and $\eps(k^*) = 2^{-k^*} = (1/2)^{(m/n)\ln 2} \approx 0.6185^{m/n}$.
+\end{theorem}
+\begin{proof}
+Minimising $\eps$ is equivalent to minimising $g(k) = \ln \eps = k\ln(1 - e^{-kn/m})$. Substitute $p = e^{-kn/m}$, so that $k = -(m/n)\ln p$ and
+\[
+  g = -\frac{m}{n}\,\ln p \,\ln(1-p) .
+\]
+The expression $\ln p \ln(1-p)$ is positive on $(0,1)$, tends to $0$ at both ends and is symmetric under $p \leftrightarrow 1-p$; a short calculation shows that its only critical point in $(0,1)$ is $p = 1/2$, where it attains its maximum~\cite[Sec.~2.1]{broder2004}. This maximum minimises $g$. From $e^{-kn/m} = 1/2$ we get $k^* = (m/n)\ln 2$, the fraction of zero bits is $p = 1/2$, and $\eps = (1-p)^{k^*} = 2^{-k^*}$. Finally $2^{-\ln 2} = e^{-(\ln 2)^2} \approx 0.6185$.
+\end{proof}
+
+As~\cite[Sec.~2.1]{broder2004} observes, $p = 1/2$ is also optimal when $(1-1/m)^{kn}$ is used in place of the exponential approximation, so the ``half full'' rule does not depend on the approximation.
+
+\begin{corollary}[Optimal size]
+\label{cor:optm}
+To achieve false positive rate $\eps$ with the optimal $k$, a Bloom filter needs
+\[
+  m = \frac{n\ln(1/\eps)}{(\ln 2)^2} = \frac{n \lgtwo(1/\eps)}{\ln 2} = \lgtwo e \cdot n\lgtwo(1/\eps) \approx 1.44\, n\lgtwo(1/\eps)
+\]
+bits, and uses $k = \lgtwo(1/\eps)$ hash functions.
+\end{corollary}
+\begin{proof}
+At the optimum, $\ln \eps = -(m/n)(\ln 2)^2$; solve for $m$. Then $k = (m/n)\ln 2 = \ln(1/\eps)/\ln 2 = \lgtwo(1/\eps)$.
+\end{proof}
+
+These are the formulas our implementation uses to size a filter from $(n, \eps)$. For example, $\eps = 1\%$ requires $9.585$ bits per element and $k = 7$ hash functions (after rounding).
+
+\subsection{The lower bound and the 1.44 gap}
+How good is $1.44\,n\lgtwo(1/\eps)$? The following lower bound is due to Carter, Floyd, Gill, Markowsky and Wegman~\cite{carter1978}; we present the counting argument as given in~\cite[Sec.~2.2]{broder2004}.
+
+\begin{theorem}[Lower bound]
+\label{thm:lower}
+Any data structure that represents every $n$-element subset of a universe of size $u \gg n$ with no false negatives and false positive rate at most $\eps$ must use at least $n \lgtwo(1/\eps)$ bits in the worst case (asymptotically).
+\end{theorem}
+\begin{proof}
+A structure of $m$ bits has at most $2^m$ distinct states. Each state must be a valid representation of every set it is used for, so it accepts all elements of those sets; and since it is valid for at least one $n$-set, it accepts at most $n + \eps(u-n)$ elements in total. Consequently one state can represent at most $\binom{n + \eps(u-n)}{n}$ different $n$-sets. All $\binom{u}{n}$ sets must be representable, so
+\[
+  2^m \binom{n + \eps(u-n)}{n} \ge \binom{u}{n}
+  \quad\Longrightarrow\quad
+  m \ge \lgtwo \frac{\binom{u}{n}}{\binom{n + \eps(u-n)}{n}} \approx \lgtwo \frac{\binom{u}{n}}{\binom{\eps u}{n}} \approx \lgtwo \eps^{-n} = n\lgtwo\frac1\eps ,
+\]
+where the approximations hold for $n \ll \eps u$.
+\end{proof}
+
+\begin{corollary}[The 1.44 gap]
+\label{cor:gap}
+A Bloom filter with optimal parameters uses $\lgtwo e \approx 1.4427$ times the minimum possible space, i.e.\ about $44\%$ more. Equivalently, with $m = jn$ bits a Bloom filter achieves $\eps \approx 0.6185^{j}$, whereas the lower bound allows $\eps = 0.5^{j}$~\cite[Sec.~2.2]{broder2004}.
+\end{corollary}
+
+The lower bound can be met for \emph{static} sets: a perfect hash function mapping $S$ to distinct cells, each holding a $\lgtwo(1/\eps)$-bit fingerprint, achieves it up to lower-order terms~\cite[Sec.~2.2]{broder2004}. Practical structures that approach it, notably the xor filter (\cref{sec:xor}), are built on this idea. Our experiment~4 measures overhead factors of $1.437$--$1.453$ for the Bloom filter and $1.228$ for the xor filter (\cref{sec:exp4}).
+
+\subsection{The correction of Bose et al.}
+\label{sec:bose}
+Bose, Guo, Kranakis and co-authors~\cite{bose2008} examined \cref{ass:bits} directly. Their counterexample takes $n = 1$, $k = 2$, $m = 2$: the classical expression $(1-p')^k$ with $p' = (1/2)^2$ gives $9/16$, whereas enumerating the $2^{4}$ equally likely outcomes of the four hash values gives a true false positive rate of $5/8$~\cite[Sec.~1]{bose2008}.
+
+\begin{theorem}[Bose et al.~{\cite[Sec.~2, Theorem~1]{bose2008}}]
+\label{thm:bose}
+Under \cref{ass:hash} (all $k(n+1)$ hash values independent and uniform, positions may repeat), the false positive rate is exactly
+\[
+  p_{k,n,m} = \frac{1}{m^{k(n+1)}} \sum_{i=1}^{m} i^{k}\, i!\, \binom{m}{i} \stirling{kn}{i},
+\]
+where $\stirling{a}{b}$ denotes a Stirling number of the second kind.
+\end{theorem}
+\begin{proof}[Proof sketch]
+Condition on the set $I$ of bits that are $1$ after the insertions. The $kn$ insertion positions form a surjection onto $I$, of which there are $|I|!\,\stirling{kn}{|I|}$, so $\Pr[\text{the set of 1 bits is } I] = |I|!\,\stirling{kn}{|I|}/m^{kn}$. Given $I$, the $k$ query positions are independent and uniform, so all of them land in $I$ with probability $(|I|/m)^k$. Summing over the $\binom{m}{i}$ sets $I$ of each size $i$ gives the formula.
+\end{proof}
+
+Bose et al.\ also show that $(1 - p')^k < p_{k,n,m}$ for $k \ge 2$, with the relative gap vanishing as $m$ grows~\cite[Theorem~3]{bose2008}. The classical formula is therefore a strict \emph{lower} bound on the true rate: it underestimates, but only noticeably for small filters. We verified \cref{thm:bose} by exhaustive enumeration for six small $(n, m, k)$ and by simulation (experiment~3, \cref{sec:exp3}): at $m = 8$, $n = 2$, $k = 3$ the true rate is $1.26$ times the classical value.
+
+An important qualification: \cref{thm:bose} is exact for the fully random hashing model of \cref{ass:hash}. Practical filters, including ours, use double hashing (next subsection), for which the $k$ positions of one key are correlated. For small filters the rate under double hashing is higher still ($1.48$ times the classical value at $m = 8$ in experiment~3), so Bose et al.'s formula is exact for the idealised model but not for double-hashed filters.
+
+\subsection{Double hashing}
+\label{sec:double}
+Computing $k$ independent hash functions is expensive. Kirsch and Mitzenmacher~\cite{kirsch2008} showed that two suffice: with $h_1, h_2$ independent and uniform, use the positions
+\[
+  g_i(x) = h_1(x) + i\, h_2(x) \bmod m, \qquad i = 0, 1, \dots, k-1 .
+\]
+\begin{theorem}[Kirsch and Mitzenmacher~{\cite[Sec.~5.2, Theorem~5.2]{kirsch2008}}]
+For $m = cn$ with $c$ and $k$ fixed, the false positive probability of a Bloom filter using double hashing satisfies
+\[
+  \lim_{n\to\infty} \Pr(\text{false positive}) = \bigl(1 - e^{-k/c}\bigr)^k ,
+\]
+the same limit as with $k$ independent hash functions.
+\end{theorem}
+The proof views insertions as balls thrown into bins and shows that the number of a query's positions that land in occupied bins converges to the same limiting distribution as in the independent case~\cite[Sec.~4]{kirsch2008}. The guarantee is \emph{asymptotic}: experiment~3 shows that for very small filters double hashing is measurably worse, while experiments~1 and~2 show no detectable difference from the classical formula at $n = 10^6$. Kirsch and Mitzenmacher also analyse an ``enhanced'' variant that adds a term $f(i)$ such as $i^2$, and a partitioned variant with $k$ sub-arrays~\cite[Sec.~5]{kirsch2008}. Our implementation uses the plain scheme above, with $h_1$ and $h_2$ taken from one hash digest.
+
+% ===========================================================================
+\section{Follow-up work}
+\label{sec:followup}
+
+The proposal singles out two follow-up structures for detailed treatment: the counting Bloom filter, as the simplest extension that supports deletion, and the xor filter, as a recent structure that beats the Bloom filter's space bound for static sets. Other variants are surveyed in \cref{sec:survey}.
+
+\subsection{Counting Bloom filters}
+\label{sec:counting}
+
+\paragraph{Motivation.} A plain Bloom filter cannot delete. Clearing the bits of a deleted element would also clear bits shared with other elements and create false negatives. Fan, Cao, Almeida and Broder~\cite[Sec.~4.3]{fan2000} met this problem in \emph{Summary Cache}, a protocol in which cooperating web proxies exchange compact summaries of their cache contents: the summaries must follow evictions as well as insertions. Their solution is to replace each bit by a small counter. (The name ``counting Bloom filter'' was introduced later~\cite[Sec.~2.5, footnote~2]{broder2004}.)
+
+\paragraph{Structure.} Each of the $m$ positions holds a counter $C[\ell]$ recording how many inserted elements hash to $\ell$. Insertion increments the $k$ counters of an element and deletion decrements them; a position counts as ``set'' if its counter is positive. Queries are answered exactly as in \cref{alg:bloom}, with ``$B[h_i(z)] = 0$'' replaced by ``$C[h_i(z)] = 0$''. As long as no counter overflows, the set of positive counters is exactly the bit array of a plain Bloom filter on the current set, so the false positive rate is that of a fresh Bloom filter built from the remaining elements.
+
+\begin{algorithm}[htbp]
+\caption{Counting Bloom filter with 4-bit saturating counters (as implemented).}
+\label{alg:counting}
+\small\begin{algorithmic}[1]
+\Procedure{Insert}{$x$}
+  \For{$i \gets 1$ \textbf{to} $k$}
+    \If{$C[h_i(x)] < 15$} \Comment{a counter that reaches $15$ is saturated}
+      \State $C[h_i(x)] \gets C[h_i(x)] + 1$
+    \EndIf
+  \EndFor
+\EndProcedure
+\Statex
+\Procedure{Remove}{$x$}
+  \If{\Call{Query}{$x$} $=$ \textsc{definitely not in $S$}}
+    \State \textbf{report an error} \Comment{$x$ was never inserted}
+  \EndIf
+  \For{$i \gets 1$ \textbf{to} $k$}
+    \If{$C[h_i(x)] < 15$} \Comment{saturated counters are never decremented}
+      \State $C[h_i(x)] \gets C[h_i(x)] - 1$
+    \EndIf
+  \EndFor
+\EndProcedure
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{How large must the counters be?} Fan et al.\ state that ``allocating 4 bits per count is amply sufficient''~\cite[Sec.~4.3]{fan2000}. The analysis in~\cite[Sec.~2.5]{broder2004} makes this precise: a fixed counter receives a binomial number of increments, so
+\[
+  \Pr[C[\ell] \ge j] \le \binom{nk}{j} \frac{1}{m^{j}} \le \left(\frac{e\,nk}{j\,m}\right)^{j} .
+\]
+With $k \le (m/n)\ln 2$ and $j = 16$, a union bound over all counters gives
+\[
+  \Pr[\max_\ell C[\ell] \ge 16] \le m \left(\frac{e \ln 2}{16}\right)^{16} \approx 1.37 \times 10^{-15} \cdot m .
+\]
+For any realistic $m$, overflow is therefore extremely unlikely at the optimal load. The price of deletion is memory: four bits per position instead of one, i.e.\ four times the space of a plain Bloom filter with the same $m$.
+
+\paragraph{Overflow handling.} Two policies appear in the literature and in practice. The survey~\cite[Sec.~2.5]{broder2004} describes leaving an overflowed counter at its maximum value but continuing to decrement it later; this ``can cause a later false negative only if eventually the counter goes down to 0 when it should have remained nonzero''. Our copy of~\cite{fan2000} does not discuss overflow handling. Our implementation uses the more conservative policy of \cref{alg:counting}: a saturated counter is \emph{never} decremented. This policy can never cause a false negative, because a saturated counter stays positive forever; its cost is that ``stuck'' counters may remain positive after all elements that set them have been deleted, which can only add false positives. Experiment~7 (\cref{sec:exp7}) shows that this happens only in deliberately overloaded filters.
+
+\paragraph{Running example.} \Cref{fig:running-counting} repeats the running example with 4-bit counters (64 bits of memory instead of 16). After the three insertions the counters at positions $9$ and $15$ equal $2$. Removing \emph{banana}, with $h(\text{banana}) = \{9, 12, 15\}$, sets counter $12$ to $0$ (so banana is now rejected) and reduces counters $9$ and $15$ to $1$; they stay positive because apple and cherry still need them. A plain Bloom filter could not do this: clearing bits $9$ and $15$ would create false negatives for apple and cherry. \emph{Kiwi} remains a false positive, because its counters $\{13, 3, 9\}$ come from apple and cherry.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.66\linewidth]{running_3_counting.png}
+\caption{Running example (our own drawing), $m=16$, $k=3$, 4-bit counters: removing \emph{banana} decrements counters $9$, $12$ and $15$. Shared counters stay positive, so apple and cherry are still found.}
+\label{fig:running-counting}
+\end{figure}
+
+\subsection{Xor filters}
+\label{sec:xor}
+Graf and Lemire~\cite{graf2020} proposed the xor filter for \emph{static} sets: the set is known in advance and does not change after construction. In exchange for giving up insertion, the filter reaches about $1.23$ times the lower bound of \cref{thm:lower}.
+
+\paragraph{Structure and query.} Let $f$ be the fingerprint length in bits (we use $f = 8$). The filter is an array $B$ of
+\[
+  c = \lfloor 1.23\, n \rfloor + 32
+\]
+$f$-bit entries, divided into three equal blocks~\cite[Sec.~3, Table~1]{graf2020}. Three hash functions $h_0, h_1, h_2$ map each key to one slot in each block, and a fourth hash gives an $f$-bit fingerprint $\mathrm{fp}(x)$. Construction ensures the invariant
+\begin{equation}
+  B[h_0(x)] \xor B[h_1(x)] \xor B[h_2(x)] = \mathrm{fp}(x) \qquad \text{for every } x \in S .
+  \label{eq:xor-invariant}
+\end{equation}
+
+\begin{algorithm}[htbp]
+\caption{Xor filter query~\cite[Algorithm~1]{graf2020}.}
+\label{alg:xor-query}
+\small\begin{algorithmic}[1]
+\Function{Query}{$z$}
+  \State \Return $\bigl(B[h_0(z)] \xor B[h_1(z)] \xor B[h_2(z)] = \mathrm{fp}(z)\bigr)$
+\EndFunction
+\end{algorithmic}
+\end{algorithm}
+
+Members always satisfy~\eqref{eq:xor-invariant}. For a non-member, the xor of three entries is unrelated to its fingerprint, so it matches with probability $2^{-f}$, independently of $n$~\cite[Sec.~3]{graf2020}. With $f = 8$ the false positive rate is $1/256 \approx 0.39\%$, at $1.23 \cdot 8 = 9.84$ bits per key. Every query costs exactly three memory accesses, whatever the error rate.
+
+\paragraph{Construction by peeling.} Building $B$ amounts to solving a system of xor equations, one per key, with three unknowns each. Graf and Lemire solve it by \emph{peeling}~\cite[Sec.~3.2, Algorithms~2--4]{graf2020}. View each key as a hyperedge joining its three slots. If some slot is used by exactly one key, that key's equation can be satisfied last by choosing the value of that slot, whatever the other two slots contain. Removing the key may create new slots with exactly one key, and so on.
+
+\begin{algorithm}[htbp]
+\caption{Xor filter construction~\cite[Algorithms~2--4]{graf2020}.}
+\label{alg:xor-build}
+\small\begin{algorithmic}[1]
+\Function{Build}{$S$}
+  \Repeat \Comment{Algorithm 2: retry with a new seed on failure}
+    \State choose a fresh seed for $h_0, h_1, h_2$
+    \State $\mathit{count}[j] \gets$ number of keys using slot $j$, for all $j$
+    \State $Q \gets \{\, j : \mathit{count}[j] = 1 \,\}$; \quad $\sigma \gets$ empty stack
+    \While{$Q \ne \emptyset$} \Comment{Algorithm 3: peeling}
+      \State remove a slot $j$ from $Q$
+      \If{$\mathit{count}[j] = 1$}
+        \State $x \gets$ the unique key using slot $j$
+        \State push $(x, j)$ onto $\sigma$
+        \For{each slot $j'$ of $x$}
+          \State $\mathit{count}[j'] \gets \mathit{count}[j'] - 1$
+          \If{$\mathit{count}[j'] = 1$}
+            \State add $j'$ to $Q$
+          \EndIf
+        \EndFor
+      \EndIf
+    \EndWhile
+  \Until{$|\sigma| = |S|$} \Comment{every key was peeled}
+  \State $B \gets$ all zeros
+  \While{$\sigma \ne \emptyset$} \Comment{Algorithm 4: assign in reverse order}
+    \State pop $(x, j)$ from $\sigma$
+    \State $B[j] \gets \mathrm{fp}(x) \xor B[h_0(x)] \xor B[h_1(x)] \xor B[h_2(x)]$ \Comment{$B[j]$ is $0$ here}
+  \EndWhile
+  \State \Return $B$
+\EndFunction
+\end{algorithmic}
+\end{algorithm}
+
+Two points make this work. First, finding ``the unique key using slot $j$'' does not require storing lists: it suffices to keep, for each slot, the count and the xor of the identifiers of the keys using it; when the count is $1$, the xor \emph{is} the key~\cite[Sec.~3.2]{graf2020}. Second, assignment in reverse peeling order is correct. Every key $y$ assigned after $x$ was peeled before $x$, through a slot that at that moment was used by $y$ alone; since $x$ was still present then, $x$ does not use that slot. Hence assigning $y$ never changes a slot of $x$, and~\eqref{eq:xor-invariant} remains true for $x$. Each slot is peeled at most once, so it is written at most once. Peeling succeeds with high probability when the array has at least about $1.23$ slots per key, a threshold that comes from the theory of random hypergraphs; the extra $32$ slots protect small sets~\cite[Sec.~3.2]{graf2020}. In all of our builds with $n = 10^6$ the first seed succeeded.
+
+\paragraph{Running example.} \Cref{fig:running-xor-peel,fig:running-xor-assign} build a toy xor filter for apple, banana and cherry. For readability we use $c = 9$ one-byte slots in three blocks $\{0,1,2\}$, $\{3,4,5\}$, $\{6,7,8\}$, instead of the $\lfloor 1.23 \cdot 3\rfloor + 32 = 35$ slots the formula prescribes. The keys use slots apple $(0,3,8)$, banana $(2,3,6)$ and cherry $(0,5,8)$, with fingerprints $155$, $34$ and $247$. Initially slots $2$, $5$ and $6$ hold one key each. Peeling removes banana (via slot $2$), then cherry (via slot $5$), after which slot $3$ holds only apple, which is removed last. Assignment in reverse order sets $B[3] = 155$, $B[5] = 247$, and finally $B[2] = 34 \xor 155 \xor 0 = 185$. A query for apple computes $B[0] \xor B[3] \xor B[8] = 155 = \mathrm{fp}(\text{apple})$; a query for kiwi computes $B[1] \xor B[5] \xor B[8] = 247 \ne \mathrm{fp}(\text{kiwi}) = 161$, so kiwi, the false positive of the Bloom filter, is rejected here.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.61\linewidth]{running_4_xor_peel.png}
+\caption{Running example (our own drawing): peeling a toy xor filter with $c=9$ slots in three blocks. Keys are removed through slots used by exactly one key: banana (slot~2), cherry (slot~5), apple (slot~3).}
+\label{fig:running-xor-peel}
+\end{figure}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.61\linewidth]{running_5_xor_assign.png}
+\caption{Running example (our own drawing): assigning the toy xor filter in reverse peeling order, giving $B = (0,0,185,155,0,247,0,0,0)$. Each slot is written once.}
+\label{fig:running-xor-assign}
+\end{figure}
+
+\paragraph{Trade-offs.} The xor filter uses about $1.23\lgtwo(1/\eps)$ bits per key against the Bloom filter's $1.44\lgtwo(1/\eps)$, and its query cost does not grow with $\lgtwo(1/\eps)$. Its limitations are that the set must be static (no insertions or deletions after construction), that construction needs the whole set in memory and is slower than inserting into a Bloom filter, and that the error rate is restricted to powers of two~\cite[Sec.~1--3]{graf2020}. A compressed variant, xor+, lowers the space to about $1.08\lgtwo(1/\eps) + 0.5$ bits per key~\cite[Sec.~3.3]{graf2020}.
+
+\subsection{A short survey of other variants}
+\label{sec:survey}
+
+\paragraph{Cuckoo filters.} Fan, Andersen, Kaminsky and Mitzenmacher~\cite{fan2014} store an $f$-bit fingerprint of each item in one of two candidate buckets of $b$ entries. The second bucket is computed from the first and the fingerprint alone (``partial-key cuckoo hashing'', $i_2 = i_1 \xor \mathrm{hash}(\mathrm{fp})$), so items can be relocated without access to the original key~\cite[Sec.~3.1]{fan2014}. A lookup examines two buckets, and deletion removes one copy of the fingerprint~\cite[Sec.~3.2--3.3]{fan2014}. Cuckoo filters therefore support deletion with about $(\lgtwo(1/\eps) + 3)/\alpha$ bits per item, where $\alpha$ is the achievable load ($95.5\%$ for $b = 4$), and they use less space than a space-optimised Bloom filter when $\eps < 3\%$~\cite[Sec.~5--6]{fan2014}. Unlike a counting Bloom filter, they need no fourfold memory increase to delete; on the other hand, insertion can fail when the table is nearly full.
+
+\paragraph{Binary fuse filters.} Graf and Lemire~\cite{graf2022} refined the xor filter by placing each key's three (or four) slots in nearby segments of the array, which makes peeling succeed at a lower space overhead and improves memory locality during construction. Binary fuse filters use about $1.125\lgtwo(1/\eps)$ bits per key with three hash functions (within $13\%$ of the lower bound) and $1.075\lgtwo(1/\eps)$ with four (within $7.5\%$), and their construction can be more than twice as fast as that of xor filters~\cite[abstract, Sec.~3, Table~1]{graf2022}.
+
+\paragraph{Learned Bloom filters.} Mitzenmacher~\cite{mitzenmacher2018} analysed \emph{learned} Bloom filters, in which a machine-learning classifier $f$ is trained to separate keys from typical non-keys. A query $y$ is accepted if $f(y) \ge \tau$; keys with $f(y) < \tau$ are stored in a smaller backup Bloom filter, so there are still no false negatives~\cite[Sec.~3.1]{mitzenmacher2018}. A key observation of the paper is that the false positive guarantee of a learned filter depends on the \emph{query distribution}, because it is estimated on a test set, whereas a standard Bloom filter's guarantee holds for every non-member~\cite[Sec.~3.2]{mitzenmacher2018}. The paper also gives a model of how accurate and small the classifier must be to save space, and shows that ``sandwiching'' the classifier between two Bloom filters is optimal in that model~\cite[Sec.~4--5]{mitzenmacher2018}.
+
+% ===========================================================================
+\section{Implementation and experimental results}
+\label{sec:experiments}
+
+\subsection{Implementation}
+\label{sec:impl}
+All structures were implemented in Python (version 3.15) as a small package, using only \texttt{numpy}, \texttt{pandas}, \texttt{matplotlib} and \texttt{pytest}.
+\begin{itemize}
+  \item \textbf{Bloom filter.} The bit array is a \texttt{bytearray} of $\lceil m/8 \rceil$ bytes. The filter can be constructed either from $(m, k)$ or from $(n, \eps)$ using \cref{cor:optm}, with $k$ rounded to the nearest integer and $m$ rounded up. Positions use double hashing (\cref{sec:double}): $h_1$ and $h_2$ are the two 64-bit halves of a single 128-bit BLAKE2b digest of the key, with the filter's seed as the BLAKE2b salt. Keys may be strings, byte strings or integers.
+  \item \textbf{Bloom's Method~1.} An open-addressing table of $c$-bit codes, probed by double hashing. The number of cells is rounded up to a prime so that the probe sequence visits every cell; the first code bit is forced to $1$, as in~\cite{bloom1970}. A probe counter reports the number of bits tested in Bloom's unit.
+  \item \textbf{Counting Bloom filter.} Two 4-bit counters per byte, with the saturating policy of \cref{alg:counting}, and a count of saturated counters.
+  \item \textbf{Xor filter.} Eight-bit fingerprints, three blocks, $c = \lfloor 1.23n \rfloor + 32$, peeling with the count/xor representation, and up to 100 retries with consecutive seeds (\cref{alg:xor-build}).
+\end{itemize}
+A test suite of $39$ tests checks that there are never false negatives, that deletion is correct, that xor construction succeeds on large sets, that the parameter formulas are right, that \cref{thm:bose} matches exhaustive enumeration, and that measured false positive rates are close to theory for fixed seeds.
+
+\subsection{Experimental setup}
+Unless stated otherwise, every false positive measurement uses $n = 10^6$ stored keys and $10^6$ non-member queries, repeated over five seeds ($0$--$4$); figures show the mean with error bars of one standard deviation. Stored keys and queries are distinct random integers from disjoint ranges, except in experiment~5, which uses synthetic URL-like and e-mail-like strings. The pure-Python classes are too slow for $10^6 \times 10^6$ measurements across many settings, so the false positive experiments use vectorised \texttt{numpy} versions of the same filters; the test suite verifies that they produce exactly the same bits and answers as the classes. Memory and timing measurements (experiments 5, 6 and 8) use the classes themselves. The exceptions to $n = 10^6$ are deliberate: experiment~3 studies small filters ($m \le 512$), experiment~6 uses $n = 50{,}000$ to match Bloom's hyphenation example, the saturation and churn parts of experiment~7 use deliberately overloaded filters, and timings are averaged over $10^5$ operations. Wall-clock times are for pure Python on one machine and should be read as relative, not absolute, measurements. The complete suite runs in $330$ seconds.
+
+\subsection{Experiment 1: false positive rate versus bits per element}
+\label{sec:exp1}
+We varied $m/n$ from $2$ to $20$ with $k = \operatorname{round}((m/n)\ln 2)$ and compared the measured rate with $(1 - e^{-kn/m})^k$. \Cref{fig:exp1} shows that the classical formula is accurate at this scale: the largest relative deviation for $m/n \le 12$ is $0.98\%$. For example, at $m/n = 8$ and $k = 6$ the measured rate is $(2.163 \pm 0.007)\times10^{-2}$ against $2.158\times10^{-2}$ predicted, and at $m/n = 12$, $k = 8$ it is $(3.136 \pm 0.067)\times10^{-3}$ against $3.142\times10^{-3}$. For $m/n \ge 13$ the expected number of false positives per run is only about $70$--$500$, so sampling noise of $4$--$12\%$ per seed explains the larger deviations (up to $11.7\%$ at $m/n = 20$); they are not a failure of the model.
+
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.59\linewidth]{exp1_fpr_vs_bits.png}
+\caption{Experiment 1: false positive rate versus bits per element at the optimal integer $k$ ($n = 10^6$, $10^6$ non-member queries, 5 seeds).}
+\label{fig:exp1}
+\end{figure}
+
+\subsection{Experiment 2: false positive rate versus \texorpdfstring{$k$}{k}}
+\label{sec:exp2}
+For fixed $m/n$ we varied $k$ to test \cref{thm:optk} (\cref{fig:exp2}). For $m/n = 8$, $(m/n)\ln 2 = 5.55$; both the theoretical and the measured minimum are at $k = 6$ (measured $2.163\times10^{-2}$, against $2.298\times10^{-2}$ at $k = 7$), and the fraction of $1$ bits at $k = 6$ is $0.528$. For $m/n = 16$, $(m/n)\ln 2 = 11.09$; the theoretical minimum is at $k = 11$ with a fill ratio of $0.497$, while the measured minimum falls at $k = 12$ ($4.572\times10^{-4}$ against $4.642\times10^{-4}$ at $k = 11$). The curve is very flat near its minimum and the two values are within the sampling noise, so the measurement is consistent with the theory. In both cases the optimum is where about half of the bits are $1$, as predicted.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.68\linewidth]{exp2_fpr_vs_k.png}
+\caption{Experiment 2: false positive rate versus the number of hash functions $k$ for fixed $m/n$, with the fill ratio. The minimum lies near $k = (m/n)\ln 2$, where about half of the bits are $1$.}
+\label{fig:exp2}
+\end{figure}
+
+\subsection{Experiment 3: small filters}
+\label{sec:exp3}
+To observe the effect described in \cref{sec:bose}, we built filters with $m = 8$ to $512$, $n = m/4$ and $k = 3$, under both truly independent hash positions and double hashing (\cref{fig:exp3,tab:exp3}). Bose et al.'s formula agrees with simulation of independent hashing to within $0.21\%$ at every size, confirming \cref{thm:bose}. The classical formula underestimates the true rate, by a factor of $1.26$ at $m = 8$, and the gap closes as $m$ grows. With double hashing the rate is higher still at small $m$ ($1.48$ times the classical value at $m = 8$), because the three positions of a key are correlated; by $m = 512$ all curves have converged.
+
+\begin{table}[!htbp]
+\centering
+\caption{Experiment 3: false positive rates of small filters ($n = m/4$, $k = 3$, $10^6$ queries per point and seed).}
+\label{tab:exp3}
+\begin{tabular}{rrccccc}
+\toprule
+$m$ & $n$ & classical & $(1-p')^k$ & Bose exact & measured (indep.) & measured (double h.) \\
+\midrule
+8   & 2   & 0.1469 & 0.1675 & 0.1846 & 0.1844 & 0.2178 \\
+16  & 4   & 0.1469 & 0.1566 & 0.1650 & 0.1649 & 0.1811 \\
+32  & 8   & 0.1469 & 0.1516 & 0.1557 & 0.1557 & 0.1633 \\
+64  & 16  & 0.1469 & 0.1492 & 0.1513 & 0.1511 & 0.1549 \\
+128 & 32  & 0.1469 & 0.1481 & 0.1491 & 0.1493 & 0.1508 \\
+256 & 64  & 0.1469 & 0.1475 & 0.1480 & 0.1479 & 0.1488 \\
+512 & 128 & 0.1469 & 0.1472 & 0.1474 & 0.1471 & 0.1479 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.78\linewidth]{exp3_small_filters.png}
+\caption{Experiment 3: small filters ($n = m/4$, $k = 3$). Left: measured rates under independent hashing and double hashing, with the classical formula, $(1-p')^k$, and the exact formula of Bose et al.~\cite{bose2008}. Right: the same rates divided by the classical formula.}
+\label{fig:exp3}
+\end{figure}
+
+\subsection{Experiment 4: space versus the lower bound}
+\label{sec:exp4}
+For target rates from about $0.2$ down to $5\times10^{-4}$ we built Bloom filters with $n = 10^6$ using \cref{cor:optm}, measured their false positive rates, and computed bits per element divided by $\lgtwo(1/\eps)$ using the \emph{measured} $\eps$ (\cref{fig:exp4}). The ratio lies between $1.437$ and $1.453$ across the whole range, in agreement with $\lgtwo e = 1.4427$ (\cref{cor:gap}); for example, $\eps = 1\%$ costs $9.585$ bits per element. The 8-bit xor filter uses $9.8403$ bits per element and has a measured rate of $0.00387$, against the theoretical $1/256 = 0.00391$, for a ratio of $1.228$ to the lower bound. At this error rate the xor filter therefore needs about $15\%$ less space than a Bloom filter.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.78\linewidth]{exp4_space.png}
+\caption{Experiment 4: bits per element needed for a target false positive rate ($n = 10^6$). Left: the lower bound $\lgtwo(1/\eps)$, the Bloom filter ($1.44\times$) and the xor filter ($1.23\times$). Right: the measured overhead factors.}
+\label{fig:exp4}
+\end{figure}
+
+\subsection{Experiment 5: comparison with an exact hash set}
+\label{sec:exp5}
+To make the space advantage concrete, we stored synthetic URL-like keys (mean length $48.3$ characters) and e-mail-like keys (mean length $25.8$) in a Bloom filter with $\eps = 1\%$ and in Python's built-in \texttt{set}, for $n = 10^4$, $10^5$ and $10^6$. Memory was measured with \texttt{tracemalloc}, which counts the allocations actually made, rather than \texttt{sys.getsizeof}, which ignores the key objects. \Cref{tab:exp5,fig:exp5} summarise the results.
+
+\begin{table}[!htbp]
+\centering
+\caption{Experiment 5: memory of a Bloom filter with $\eps = 1\%$ versus a Python \texttt{set} holding the same keys (bytes, measured with \texttt{tracemalloc}).}
+\label{tab:exp5}
+\small
+\begin{tabular}{lrrrrrc}
+\toprule
+keys & $n$ & Bloom (theory) & Bloom (measured) & set + keys & ratio & measured FPR \\
+\midrule
+e-mail & $10^4$ & 11{,}981 & 12{,}351 & 1{,}197{,}764 & $97\times$ & 0.997\% \\
+e-mail & $10^5$ & 119{,}813 & 120{,}175 & 10{,}876{,}481 & $91\times$ & 1.01\% \\
+e-mail & $10^6$ & 1{,}198{,}132 & 1{,}198{,}488 & 100{,}812{,}383 & $84\times$ & 1.01\% \\
+URL & $10^4$ & 11{,}981 & 12{,}357 & 1{,}423{,}053 & $115\times$ & 1.01\% \\
+URL & $10^5$ & 119{,}813 & 120{,}183 & 13{,}129{,}376 & $109\times$ & 1.01\% \\
+URL & $10^6$ & 1{,}198{,}132 & 1{,}198{,}508 & 123{,}344{,}612 & $103\times$ & 0.993\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Three observations follow. First, the Bloom filter's measured memory matches the theoretical $m/8$ bytes closely; the difference of about $370$ bytes is the fixed overhead of the Python objects, so at $n = 10^6$ the two agree within $0.04\%$. Second, the filter's size is the same for URLs and e-mail addresses, confirming that the space does not depend on the size of the elements, whereas the set's memory grows with key length. The set and its keys use $84$--$115$ times more memory; even the set's hash table alone, without the key strings, is $28$--$42$ times larger than the filter. Third, the measured false positive rate is $0.993$--$1.01\%$, on target, while the set never errs. The set is, however, much faster in our setting: at $n = 10^6$ an insertion, a rejection and a confirmation take $1.84$, $1.46$ and $1.76\,\mu$s per key for the pure-Python Bloom filter, against $0.059$, $0.060$ and $0.111\,\mu$s for the set, whose implementation is compiled C. This comparison measures interpreter overhead, not the cost of memory accesses, and should not be read as a statement about Bloom filters in general.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.70\linewidth]{exp5_memory_vs_set.png}
+\caption{Experiment 5: Bloom filter ($\eps = 1\%$) versus Python \texttt{set} for URL-like and e-mail-like keys: memory, memory ratio, false positive rate, and time per operation at $n = 10^6$.}
+\label{fig:exp5}
+\end{figure}
+
+\subsection{Experiment 6: Bloom's Method 1 versus Method 2}
+\label{sec:exp6}
+We reproduced Bloom's comparison with $n = 50{,}000$, the size of his hyphenation example, for allowable errors $P = 1/16$ and $P = 1/256$. For each method and each design fill $\phi \in \{0.1, \dots, 0.9\}$ we built the structure, measured the normalised space $S$, the mean number of bits tested to reject a non-member $T$, the error rate on $10^6$ non-members, and the wall-clock reject time (\cref{fig:exp6}).
+
+In Bloom's bit-tested model the results follow his analysis. Method~2 reaches its minimum normalised space $S = 1.4427$ at half fill, with $T = 1.73$ bits tested for $P = 1/16$ (filter size $N = 288{,}542$ bits) and $T = 1.97$ for $P = 1/256$ ($N = 577{,}083$ bits). The smallest space Method~1 reaches is $S = 2.500$ for $P = 1/16$ and $S = 1.806$ for $P = 1/256$, and it reaches these values only with long reject times ($T$ between $7$ and $28$ bits). For any given reject time, Method~2 uses less space, as \cref{eq:S1,eq:S2} predict. The measured Method~1 errors match the corrected estimate~\eqref{eq:method1-error} to within $3\%$, while Bloom's eq.~(13) overestimates them.
+
+In wall-clock time, by contrast, the methods are indistinguishable: rejection takes $1.35$--$2.19\,\mu$s for Method~1 and $1.24$--$2.35\,\mu$s for Method~2 across all settings. In Python the cost is dominated by the interpreter, not by the number of bits examined, which illustrates Bloom's own caveat in footnote~2 that the advantage of Method~2 is tied to the bit-level cost model.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.85\linewidth]{exp6_bloom_methods.png}
+\caption{Experiment 6: Bloom's Method 1 (hash codes) versus Method 2 (Bloom filter), $n = 50{,}000$, $P = 1/16$ (top) and $P = 1/256$ (bottom). Left: normalised space $S$ versus bits tested $T$, with Bloom's eqs.~(23)--(24). Middle: wall-clock reject time. Right: measured error rate.}
+\label{fig:exp6}
+\end{figure}
+
+\subsection{Experiment 7: counting Bloom filters}
+\label{sec:exp7}
+\Cref{fig:exp7} covers four aspects of the counting filter.
+
+\emph{(a) Deletions.} We inserted $10^6$ keys into a counting filter sized for $\eps = 1\%$, deleted a growing fraction of them, and compared the false positive rate with that of a plain Bloom filter built from the remaining keys. In every run the two rates were identical. After deleting half of the keys the rate is $0.0253\%$, equal to the fresh filter's $0.0253\%$ and close to the theoretical $0.0251\%$, and no counter saturated.
+
+\emph{(b) Saturation versus load.} To provoke overflow we increased the load $nk/m$ (the mean counter value) far beyond the optimal $\ln 2 \approx 0.69$, with $m = 131{,}072$ and $k = 4$. The fraction of saturated counters matches the binomial tail $\Pr[\mathrm{Bin}(nk, 1/m) \ge 15]$: for example $1.40\times10^{-3}$ measured against $1.40\times10^{-3}$ predicted at load $6$, and $2.27\times10^{-1}$ against $2.28\times10^{-1}$ at load $12$. No saturation occurred at loads up to $3$, consistent with the bound of \cref{sec:counting}.
+
+\emph{(c) Churn.} In an overloaded filter (load $6$: $m = 20{,}000$, $k = 4$, $30{,}000$ live keys) we repeatedly deleted the $3{,}000$ oldest keys and inserted $3{,}000$ new ones. After $20$ rounds $259$ counters were saturated, $229$ of them ``stale'' (their true count had fallen below $15$), but there were no false negatives in any round or seed, as the never-decrement policy guarantees.
+
+\emph{(d) Memory.} For $n = 10^6$ and $\eps = 1\%$ the counting filter uses exactly $4.00$ times the memory of the plain filter.
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.72\linewidth]{exp7_counting.png}
+\caption{Experiment 7: counting Bloom filter. (a) False positive rate after deletions, against a fresh Bloom filter of the remaining keys. (b) Fraction of saturated counters versus load, against the binomial tail. (c) Churn in an overloaded filter. (d) Memory relative to a plain Bloom filter.}
+\label{fig:exp7}
+\end{figure}
+
+\subsection{Experiment 8: running time}
+\label{sec:exp8}
+Finally we timed insertion, rejection of a non-member (Bloom's key measure), and confirmation of a member for all structures, together with xor filter construction, for $n = 10^4$ to $10^6$ (\cref{fig:exp8,tab:exp8}). In pure Python every filter operation costs one to three microseconds and is almost independent of $n$, because the per-call interpreter overhead dominates. Method~1 is the fastest at $n = 10^6$ (one hash computation and usually one or two probes), the counting filter is slowest (nibble packing and unpacking), and the Bloom and xor filters lie in between. Xor filter construction takes $0.03$\,s, $0.28$\,s and $4.18$\,s for $10^4$, $10^5$ and $10^6$ keys, roughly linear in $n$. The built-in \texttt{set} is roughly $25$--$45$ times faster per operation because it is implemented in C. These timings come from a separate run from those of experiment~5, so the Bloom filter's figures differ slightly ($1.91$ versus $1.84\,\mu$s per insertion).
+
+\begin{table}[!htbp]
+\centering
+\caption{Experiment 8: time per key at $n = 10^6$ ($\mu$s, pure Python except \texttt{set}) and memory in bits per key.}
+\label{tab:exp8}
+\begin{tabular}{lrrrr}
+\toprule
+structure & insert & reject non-member & confirm member & bits/key \\
+\midrule
+Bloom filter & 1.91 & 1.52 & 1.84 & 9.59 \\
+Counting Bloom filter & 2.79 & 1.95 & 2.30 & 38.34 \\
+Bloom's Method 1 & 1.35 & 1.46 & 1.36 & 16.00 \\
+Xor filter (build time / $n$) & 4.18 & 1.75 & 1.77 & 9.84 \\
+Python \texttt{set} (C) & 0.07 & 0.05 & 0.04 & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=0.87\linewidth]{exp8_timing.png}
+\caption{Experiment 8: wall-clock time per key for insertion, rejection and confirmation, and xor filter construction time (mean $\pm$ s.d.\ over 5 seeds).}
+\label{fig:exp8}
+\end{figure}
+
+\subsection{Summary of the experiments}
+The experiments confirm the theory of \cref{sec:analysis} where it applies and expose its limits where it does not. The classical formula is accurate for large filters (experiment~1), the optimum is at half fill (experiment~2), and the space overhead is $\lgtwo e$ (experiment~4). For small filters the classical formula underestimates, Bose et al.'s formula is exact under independent hashing, and double hashing is worse still (experiment~3). Bloom's comparison of his two methods is reproduced in his own cost model but not in wall-clock time (experiment~6), and one of his error formulas is shown to be pessimistic. The counting filter deletes correctly at four times the memory and saturates only when overloaded (experiment~7), and the xor filter beats the Bloom filter's space at the cost of a static set and a slower construction (experiments~4 and~8).
+
+% ===========================================================================
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{Real-world uses}
+The setting Bloom described, in which most queries are for absent items and a cheap ``no'' saves an expensive lookup, is common in modern systems.
+\begin{itemize}
+  \item \textbf{Storage engines.} LSM-tree key-value stores such as LevelDB, RocksDB and WiredTiger keep one Bloom filter per on-disk table, so that a lookup for a key that a table does not contain usually costs no disk read~\cite[Sec.~2]{graf2020}. Google's Bigtable uses the same technique~\cite[Sec.~2]{graf2020}.
+  \item \textbf{Web caching.} In Summary Cache, each proxy sends its neighbours a (counting) Bloom filter of its cache instead of a full directory, so that a proxy queries a neighbour only when the neighbour probably has the object~\cite[Sec.~4]{fan2000}; see also~\cite[Sec.~4]{broder2004}.
+  \item \textbf{Networking.} The survey of Broder and Mitzenmacher~\cite{broder2004} describes uses in resource and packet routing (Sec.~6--7), loop detection and queue management (Sec.~7), traffic measurement and IP traceback (Sec.~8), and peer-to-peer search and set reconciliation (Sec.~5).
+  \item \textbf{Dictionaries and databases.} Early applications include spell checkers and lists of forbidden passwords~\cite[Sec.~3.1]{broder2004}, and Bloom filters are used to reduce communication in distributed database joins~\cite[Sec.~3.2]{broder2004}.
+\end{itemize}
+Our experiment~5 is a small model of the first of these patterns: with blocked URLs or spam addresses as keys, a filter of about $1.2$\,MB stands in for $100$--$123$\,MB of exact storage, at the price of a $1\%$ rate of unnecessary exact lookups.
+
+\subsection{Limitations}
+Each structure in this report trades one property for another. The plain Bloom filter supports insertion at any time and is simple, but it cannot delete and is $44\%$ above the space lower bound. The counting filter adds deletion at four times the memory and must handle overflow; we chose a policy that can never cause false negatives, at the cost of stale counters in overloaded filters. The xor filter is close to the bound and fast to query, but it is static, needs the whole set at construction time, and supports only error rates of the form $2^{-f}$. The theory, finally, rests on idealised hashing: \cref{ass:bits} is false for small filters, and the double-hashing guarantee is asymptotic, so small filters deserve either the exact analysis or measurement.
+
+Our own study has limitations as well. The implementations are in pure Python, so wall-clock comparisons with compiled code (the \texttt{set}) or between structures whose costs differ by a few memory accesses are dominated by interpreter overhead; Bloom's bits-tested measure is the more meaningful comparison here. The keys in experiment~5 are synthetic. We could not obtain the original lower-bound paper~\cite{carter1978} and present its result as given in~\cite{broder2004}, and the copy of~\cite{fan2000} available to us is the 1998 conference version.
+
+\subsection{Open directions}
+Three directions stand out from the follow-up work. The first is \emph{dynamic} filters close to the lower bound: xor and binary fuse filters come within $7.5$--$23\%$ of the bound but are static, while dynamic structures such as cuckoo filters pay for insertion and deletion with extra bits per item and the possibility of failed insertions. Closing this gap for sets that change over time remains an active area. The second is \emph{learned} filters, whose guarantees depend on the query distribution~\cite{mitzenmacher2018}: they can save space when queries resemble the training data, but a shift in the query distribution can raise the false positive rate, so robust guarantees under changing workloads are still needed. The third is \emph{hardware-aware} design. Bloom measured cost in bits tested; on current machines the cost is cache misses, which has led to blocked Bloom filters that confine each key's bits to one cache line~\cite[Sec.~2]{graf2020}, and to filters whose construction and queries are designed for memory locality~\cite{graf2022}. Bloom's footnote~2 anticipated exactly this tension between a clean bit-level analysis and the behaviour of real hardware.
+
+% ===========================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+Bloom's 1970 paper showed that accepting a small, controlled rate of false positives reduces the memory needed for membership testing to a few bits per element, independent of the size of the elements. We have presented his two methods in modern notation, derived the false positive rate of the Bloom filter with each independence assumption made explicit, shown that the optimum is reached when half of the bits are set, and compared the resulting space $1.44\,n\lgtwo(1/\eps)$ with the lower bound $n\lgtwo(1/\eps)$. We have also discussed the exact analysis of Bose et al., which is exact under ideal hashing but not for the double hashing used in practice, and the double-hashing result of Kirsch and Mitzenmacher, which holds asymptotically. Among the follow-up structures, the counting Bloom filter adds deletion at four times the memory, and the xor filter reduces the overhead to about $1.23$ for static sets.
+
+Our experiments with up to $10^6$ keys confirm these results closely: the classical formula is accurate to within $1\%$ for $m/n \le 12$, the measured space overhead is $1.437$--$1.453$ for the Bloom filter and $1.228$ for the xor filter, and a $1\%$ Bloom filter uses $84$--$115$ times less memory than an exact Python set of URL-like and e-mail-like keys. They also show where the classical picture needs care: small filters, the cost model behind Bloom's comparison, and the overflow behaviour of counting filters. More than fifty years later, the space/time/error trade-off that Bloom identified remains the right lens for understanding approximate membership.
+
+% ===========================================================================
+\begin{thebibliography}{10}
+
+\bibitem{bloom1970}
+B.~H. Bloom.
+\newblock Space/time trade-offs in hash coding with allowable errors.
+\newblock \emph{Communications of the ACM}, 13(7):422--426, 1970.
+
+\bibitem{carter1978}
+L.~Carter, R.~Floyd, J.~Gill, G.~Markowsky and M.~Wegman.
+\newblock Exact and approximate membership testers.
+\newblock \emph{STOC}, 1978.
+
+\bibitem{fan2000}
+L.~Fan, P.~Cao, J.~Almeida and A.~Z. Broder.
+\newblock Summary cache: a scalable wide-area web cache sharing protocol.
+\newblock \emph{IEEE/ACM Transactions on Networking}, 8(3), 2000.
+
+\bibitem{broder2004}
+A.~Broder and M.~Mitzenmacher.
+\newblock Network applications of Bloom filters: a survey.
+\newblock \emph{Internet Mathematics}, 1(4), 2004.
+
+\bibitem{kirsch2008}
+A.~Kirsch and M.~Mitzenmacher.
+\newblock Less hashing, same performance: building a better Bloom filter.
+\newblock \emph{Random Structures \& Algorithms}, 33(2), 2008.
+
+\bibitem{bose2008}
+P.~Bose, H.~Guo, E.~Kranakis et~al.
+\newblock On the false-positive rate of Bloom filters.
+\newblock \emph{Information Processing Letters}, 108(4), 2008.
+
+\bibitem{fan2014}
+B.~Fan, D.~G. Andersen, M.~Kaminsky and M.~Mitzenmacher.
+\newblock Cuckoo filter: practically better than Bloom.
+\newblock \emph{CoNEXT}, 2014.
+
+\bibitem{graf2020}
+T.~M. Graf and D.~Lemire.
+\newblock Xor filters: faster and smaller than Bloom and cuckoo filters.
+\newblock \emph{ACM Journal of Experimental Algorithmics}, 25, 2020.
+
+\bibitem{graf2022}
+T.~M. Graf and D.~Lemire.
+\newblock Binary fuse filters: fast and smaller than xor filters.
+\newblock \emph{ACM Journal of Experimental Algorithmics}, 27, 2022.
+
+\bibitem{mitzenmacher2018}
+M.~Mitzenmacher.
+\newblock A model for learned Bloom filters and optimizing by sandwiching.
+\newblock \emph{NeurIPS}, 2018.
+
+\end{thebibliography}
+
+\end{document}
